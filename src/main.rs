@@ -1,26 +1,237 @@
 use futures::StreamExt;
 use gateway_api::httproutes::HttpRoute;
-use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::serde::Serialize;
-use kube::api::{ListParams, Patch};
-use kube::core::params;
+use kube::api::entry::Entry;
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Error};
 use kube::runtime::events::{Event, EventType, Recorder};
-use kube::runtime::{Controller, watcher};
+use kube::runtime::finalizer::Event::{Apply, Cleanup};
+use kube::runtime::{Controller, finalizer, watcher};
 use kube::{Api, Client, Resource, ResourceExt};
 use rust_operator::{
-    CONDITION_REASON_HTML_TOO_LARGE, Context, MANAGER, PermanentError, ReconcileError,
-    ReconcileResult, TransientError, Webpage, WebpageStatus, new_status, ready_condition,
+    CONDITION_REASON_HTML_TOO_LARGE, Context, FINALIZER_NAME, MANAGER, PermanentError,
+    ReconcileError, ReconcileResult, TransientError, Webpage, WebpageStatus, new_status,
+    ready_condition,
 };
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
-fn namespace_name_ref(wp: &Webpage) -> ReconcileResult<(String, String, OwnerReference)> {
+#[tracing::instrument(skip_all)]
+async fn reconcile(wp: Arc<Webpage>, ctx: Arc<Context>) -> ReconcileResult<Action> {
+    info!("reconcile start");
+
+    finalizer::finalizer(
+        &Api::<Webpage>::namespaced(
+            ctx.client.clone(),
+            &ResourceExt::namespace(wp.as_ref()).ok_or(PermanentError::EmptyNamespace)?,
+        ),
+        FINALIZER_NAME,
+        wp,
+        |event| async {
+            match event {
+                Apply(wp) => Box::pin(apply(&wp, &ctx)).await,
+                Cleanup(wp) => cleanup(&wp, &ctx).await,
+            }
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        finalizer::Error::ApplyFailed(err) | finalizer::Error::CleanupFailed(err) => err,
+        finalizer::Error::AddFinalizer(err) => ReconcileError::AddFinalizer(err),
+        finalizer::Error::RemoveFinalizer(err) => ReconcileError::RemoveFinalizer(err),
+        finalizer::Error::UnnamedObject => ReconcileError::UnnamedObject,
+        finalizer::Error::InvalidFinalizer => ReconcileError::InvalidFinalizer,
+    })
+}
+
+#[must_use]
+fn error_policy(_wp: Arc<Webpage>, err: &ReconcileError, _ctx: Arc<Context>) -> Action {
+    match err {
+        ReconcileError::PermanentError(_)
+        | ReconcileError::UnnamedObject
+        | ReconcileError::InvalidFinalizer => Action::await_change(),
+        ReconcileError::TransientError(_)
+        | ReconcileError::AddFinalizer(_)
+        | ReconcileError::RemoveFinalizer(_) => Action::requeue(Duration::from_secs(5)),
+    }
+}
+
+#[tracing::instrument(skip_all)]
+async fn apply(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
+    info!("apply");
+
+    let (namespace, name, controller_ref) = namespace_name_ref(wp)?;
+
+    register(ctx, &namespace, &name).await?;
+
+    let wp_api = Api::<Webpage>::namespaced(ctx.client.clone(), &namespace);
+    let wp_status = wp.status.clone().unwrap_or_default();
+    let params = PatchParams::apply(MANAGER).force();
+
+    if let Some(action) =
+        check_max_bytes(wp, ctx, wp_api.clone(), &name, &params, &wp_status).await?
+    {
+        return Ok(action);
+    }
+
+    let target_ns = rust_operator::new_namespace(&name, &controller_ref);
+    let target_ns_name = target_ns.name_any();
+
+    apply_resource(
+        Api::<Namespace>::all(ctx.client.clone()),
+        &target_ns_name,
+        &params,
+        target_ns,
+    )
+    .await?;
+
+    let ns = Api::<Namespace>::all(ctx.client.clone())
+        .get(&target_ns_name)
+        .await
+        .map_err(TransientError::GetNamespace)?;
+
+    let owner_ref = ns
+        .controller_owner_ref(&())
+        .ok_or(PermanentError::EmptyControllerOwnerReference)?;
+
+    let results: [Result<(), ReconcileError>; 4] = tokio::join!(
+        apply_resource(
+            Api::<ConfigMap>::namespaced(ctx.client.clone(), &target_ns_name),
+            &name,
+            &params,
+            rust_operator::new_config_map(wp, &name, &owner_ref),
+        ),
+        apply_resource(
+            Api::<Deployment>::namespaced(ctx.client.clone(), &target_ns_name),
+            &name,
+            &params,
+            rust_operator::new_deployment(wp, &name, &owner_ref),
+        ),
+        apply_resource(
+            Api::<Service>::namespaced(ctx.client.clone(), &target_ns_name),
+            &name,
+            &params,
+            rust_operator::new_service(&name, &owner_ref),
+        ),
+        apply_resource(
+            Api::<HttpRoute>::namespaced(ctx.client.clone(), &target_ns_name),
+            &name,
+            &params,
+            rust_operator::new_http_route(&name, &owner_ref),
+        )
+    )
+    .into();
+
+    for res in results {
+        res?;
+    }
+
+    let dep_api = Api::<Deployment>::namespaced(ctx.client.clone(), &target_ns_name);
+    let dep_status = dep_api
+        .get(&name)
+        .await
+        .map_err(TransientError::GetDeployment)?
+        .status
+        .unwrap_or_default();
+
+    apply_status::<Webpage, WebpageStatus>(
+        wp_api,
+        &name,
+        &params,
+        new_status(wp, &wp_status, &dep_status),
+    )
+    .await?;
+
+    Ok(Action::requeue(Duration::from_secs(300)))
+}
+
+async fn cleanup(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
+    let (namespace, name, controller_ref) = namespace_name_ref(wp)?;
+    deregister(ctx, &namespace, &name).await?;
+
+    let target_ns = rust_operator::new_namespace(&name, &controller_ref);
+    let target_ns_name = target_ns.name_any();
+
+    match Api::<Namespace>::all(ctx.client.clone())
+        .delete(&target_ns_name, &DeleteParams::default())
+        .await
+    {
+        Ok(_) => Ok(Action::await_change()),
+        Err(kube::Error::Api(status)) if status.is_not_found() => Ok(Action::await_change()),
+        Err(err) => Err(ReconcileError::from(TransientError::DeleteNamespace(err))),
+    }
+}
+
+async fn apply_resource<K>(
+    api: Api<K>,
+    name: &str,
+    params: &PatchParams,
+    resource: K,
+) -> Result<(), ReconcileError>
+where
+    K: Debug,
+    K: Clone,
+    K: Resource + Serialize + DeserializeOwned,
+    <K as kube::Resource>::DynamicType: Default,
+{
+    info!("apply");
+
+    api.patch(name, params, &Patch::Apply(resource))
+        .await
+        .map_err(|source| TransientError::Patch {
+            kind: K::kind(&<K as Resource>::DynamicType::default()).to_string(),
+            target: target(api.namespace(), name),
+            source: Box::new(source),
+        })?;
+
+    Ok(())
+}
+
+async fn apply_status<K, S>(
+    api: Api<K>,
+    name: &str,
+    params: &PatchParams,
+    status: S,
+) -> Result<(), ReconcileError>
+where
+    K: Debug,
+    K: Clone,
+    K: Resource + Serialize + DeserializeOwned,
+    <K as kube::Resource>::DynamicType: Default,
+    S: Serialize,
+{
+    info!("apply status");
+
+    let dynamic_resource = <K as Resource>::DynamicType::default();
+    let api_version = K::api_version(&dynamic_resource);
+    let kind = K::kind(&dynamic_resource);
+    let data = serde_json::json!({
+    "apiVersion": api_version,
+    "kind": kind,
+    "status": serde_json::to_value(status).map_err(PermanentError::Serde)?
+    });
+
+    api.patch_status(name, params, &Patch::Apply(data))
+        .await
+        .map_err(|source| {
+            ReconcileError::from(TransientError::PatchStatus {
+                kind: kind.to_string(),
+                target: target(api.namespace(), name),
+                source: Box::new(source),
+            })
+        })?;
+
+    Ok(())
+}
+
+fn namespace_name_ref(wp: &Webpage) -> Result<(String, String, OwnerReference), PermanentError> {
     let controller_ref = wp
         .controller_owner_ref(&())
         .ok_or(PermanentError::EmptyControllerOwnerReference)?;
@@ -31,33 +242,95 @@ fn namespace_name_ref(wp: &Webpage) -> ReconcileResult<(String, String, OwnerRef
     Ok((namespace, name, controller_ref))
 }
 
+fn target(ns: Option<&str>, name: &str) -> String {
+    match ns {
+        Some(ns) => format!("{ns}/{name}"),
+        None => name.to_string(),
+    }
+}
+
+const DEFAULT_NAMESPACE: &str = "default";
+const WEBPAGE_INDEX: &str = "webpage-index";
+
 #[tracing::instrument(skip_all)]
-async fn reconcile(wp: Arc<Webpage>, ctx: Arc<Context>) -> ReconcileResult<Action> {
-    info!("reconcile start");
+async fn register(ctx: &Context, namespace: &str, name: &str) -> ReconcileResult<()> {
+    info!("register");
 
-    let (namespace, name, controller_ref) = namespace_name_ref(&wp)?;
+    let params = PostParams {
+        field_manager: Some(MANAGER.to_string()),
+        ..Default::default()
+    };
 
-    let wp_api = Api::<Webpage>::namespaced(ctx.client.clone(), &namespace);
-    let wp_status = wp_api
-        .get(&name)
+    let cm_api = Api::<ConfigMap>::namespaced(ctx.client.clone(), DEFAULT_NAMESPACE);
+    cm_api
+        .entry(WEBPAGE_INDEX)
         .await
-        .map_err(TransientError::GetWebpage)?
-        .status
-        .unwrap_or_default();
+        .map_err(TransientError::GetConfigMap)
+        .map_err(ReconcileError::TransientError)?
+        .or_insert(ConfigMap::default)
+        .and_modify(|cm| {
+            cm.data
+                .get_or_insert_with(BTreeMap::default)
+                .insert(format!("{namespace}.{name}"), "true".to_string());
+        })
+        .commit(&params)
+        .await
+        .map_err(TransientError::CommitConfigMap)
+        .map_err(ReconcileError::TransientError)
+}
 
-    let params = params::PatchParams::apply(MANAGER).force();
+#[tracing::instrument(skip_all)]
+async fn deregister(ctx: &Context, namespace: &str, name: &str) -> ReconcileResult<()> {
+    info!("deregister");
 
+    let params = PostParams {
+        field_manager: Some(MANAGER.to_string()),
+        ..Default::default()
+    };
+
+    let cm_api = Api::<ConfigMap>::namespaced(ctx.client.clone(), DEFAULT_NAMESPACE);
+    let entry = cm_api
+        .entry(WEBPAGE_INDEX)
+        .await
+        .map_err(TransientError::GetConfigMap)
+        .map_err(ReconcileError::TransientError)?;
+
+    match entry {
+        Entry::Vacant(_) => Ok(()),
+        Entry::Occupied(mut entry) => {
+            if let Some(data) = entry.get_mut().data.as_mut()
+                && data.remove(&format!("{namespace}.{name}")).is_some()
+            {
+                return entry
+                    .commit(&params)
+                    .await
+                    .map_err(|err| ReconcileError::from(TransientError::CommitConfigMap(err)));
+            }
+
+            Ok(())
+        }
+    }
+}
+
+async fn check_max_bytes(
+    wp: &Webpage,
+    ctx: &Context,
+    wp_api: Api<Webpage>,
+    name: &str,
+    params: &PatchParams,
+    wp_status: &WebpageStatus,
+) -> ReconcileResult<Option<Action>> {
     if wp.spec.html.len() > rust_operator::MAX_HTML_BYTES {
         apply_status::<Webpage, WebpageStatus>(
             wp_api,
-            &name,
-            &params,
-            &rust_operator::new_too_large_status(&wp, &wp_status),
+            name,
+            params,
+            rust_operator::new_too_large_status(wp, wp_status),
         )
         .await?;
 
-        let was_too_large = ready_condition(&wp_status)
-            .is_some_and(|c| c.reason == CONDITION_REASON_HTML_TOO_LARGE);
+        let was_too_large =
+            ready_condition(wp_status).is_some_and(|c| c.reason == CONDITION_REASON_HTML_TOO_LARGE);
 
         if !was_too_large {
             ctx.recorder
@@ -79,178 +352,10 @@ async fn reconcile(wp: Arc<Webpage>, ctx: Arc<Context>) -> ReconcileResult<Actio
                 .unwrap_or_else(|err| warn!(%err, "error publishing event"));
         }
 
-        return Ok(Action::await_change());
+        return Ok(Some(Action::await_change()));
     }
 
-    let target_ns = rust_operator::new_namespace(&name, &controller_ref);
-    let target_ns_name = target_ns.name_any();
-
-    apply(
-        Api::<Namespace>::all(ctx.client.clone()),
-        &target_ns_name,
-        &params,
-        target_ns.clone(),
-    )
-    .await?;
-
-    let ns = Api::<Namespace>::all(ctx.client.clone())
-        .get(&target_ns_name)
-        .await
-        .map_err(TransientError::GetNamespace)?;
-
-    let owner_ref = ns
-        .controller_owner_ref(&())
-        .ok_or(PermanentError::EmptyControllerOwnerReference)?;
-
-    let results: [Result<(), ReconcileError>; 4] = tokio::join!(
-        apply(
-            Api::<ConfigMap>::namespaced(ctx.client.clone(), &target_ns_name),
-            &name,
-            &params,
-            rust_operator::new_config_map(&wp, &name, &owner_ref)
-        ),
-        apply(
-            Api::<Deployment>::namespaced(ctx.client.clone(), &target_ns_name),
-            &name,
-            &params,
-            rust_operator::new_deployment(&wp, &name, &owner_ref)
-        ),
-        apply(
-            Api::<Service>::namespaced(ctx.client.clone(), &target_ns_name),
-            &name,
-            &params,
-            rust_operator::new_service(&name, &owner_ref)
-        ),
-        apply(
-            Api::<HttpRoute>::namespaced(ctx.client.clone(), &target_ns_name),
-            &name,
-            &params,
-            rust_operator::new_http_route(&name, &owner_ref)
-        )
-    )
-    .into();
-
-    for res in results {
-        res?;
-    }
-
-    update_status(
-        wp_api,
-        &wp,
-        &wp_status,
-        &target_ns_name,
-        &name,
-        &params,
-        ctx,
-    )
-    .await?;
-
-    Ok(Action::requeue(Duration::from_secs(300)))
-}
-
-async fn update_status(
-    wp_api: Api<Webpage>,
-    wp: &Webpage,
-    wp_status: &WebpageStatus,
-    target_ns_name: &str,
-    name: &str,
-    params: &params::PatchParams,
-    ctx: Arc<Context>,
-) -> ReconcileResult<()> {
-    let dep_api = Api::<Deployment>::namespaced(ctx.client.clone(), target_ns_name);
-    let dep_status = dep_api
-        .get(name)
-        .await
-        .map_err(TransientError::GetDeployment)?
-        .status
-        .unwrap_or_default();
-
-    apply_status::<Webpage, WebpageStatus>(
-        wp_api,
-        name,
-        params,
-        &new_status(wp, wp_status, &dep_status),
-    )
-    .await
-}
-
-#[tracing::instrument(skip_all, fields(
-target = target(api.namespace(), name),
-kind = K::kind(&<K as Resource>::DynamicType::default()).to_string()
-))]
-async fn apply<K>(
-    api: Api<K>,
-    name: &str,
-    params: &params::PatchParams,
-    k: K,
-) -> Result<(), ReconcileError>
-where
-    K: Resource + Clone + std::fmt::Debug + Serialize + DeserializeOwned,
-    K::DynamicType: Default,
-{
-    info!("apply");
-
-    api.patch(name, params, &Patch::Apply(k))
-        .await
-        .map_err(|source| TransientError::Patch {
-            kind: K::kind(&<K as Resource>::DynamicType::default()).to_string(),
-            target: target(api.namespace(), name),
-            source: Box::new(source),
-        })?;
-    Ok(())
-}
-
-#[tracing::instrument(skip_all, fields(
-target = target(api.namespace(), name),
-kind = K::kind(&<K as Resource>::DynamicType::default()).to_string()
-))]
-async fn apply_status<K, S>(
-    api: Api<K>,
-    name: &str,
-    params: &params::PatchParams,
-    status: &S,
-) -> Result<(), ReconcileError>
-where
-    K: std::fmt::Debug,
-    K: std::clone::Clone,
-    K: Resource<Scope = NamespaceResourceScope> + Serialize + DeserializeOwned,
-    <K as kube::Resource>::DynamicType: std::default::Default,
-    S: Serialize,
-{
-    info!("apply status");
-
-    let dynamic_resource = <K as Resource>::DynamicType::default();
-    let api_version = K::api_version(&dynamic_resource);
-    let kind = K::kind(&dynamic_resource);
-    let data = serde_json::json!({
-    "apiVersion": api_version,
-    "kind": kind,
-    "status": serde_json::to_value(status).map_err(PermanentError::Serde)?
-    });
-
-    api.patch_status(name, params, &Patch::Apply(data))
-        .await
-        .map_err(|source| TransientError::PatchStatus {
-            kind: kind.to_string(),
-            target: target(api.namespace(), name),
-            source: Box::new(source),
-        })?;
-    Ok(())
-}
-
-fn target(ns: Option<&str>, name: &str) -> String {
-    match ns {
-        Some(ns) => format!("{ns}/{name}"),
-        None => name.to_string(),
-    }
-}
-
-#[tracing::instrument(skip_all, fields(%err))]
-pub fn error_policy(_wp: Arc<Webpage>, err: &ReconcileError, _ctx: Arc<Context>) -> Action {
-    match err {
-        ReconcileError::PermanentError(_) => Action::await_change(),
-        ReconcileError::TransientError(_) => Action::requeue(Duration::from_secs(5)),
-    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -298,10 +403,14 @@ async fn main() -> anyhow::Result<()> {
                 Err(err) => match err {
                     Error::ObjectNotFound(obj_ref) => debug!(%obj_ref, "object not found"),
                     Error::ReconcilerFailed(err, obj_ref) => {
-                        error!(%obj_ref, %err, "reconcile error");
+                        error!(%obj_ref, err = &err as &dyn std::error::Error, "reconcile error");
                     }
-                    Error::QueueError(err) => error!(%err, "queue error"),
-                    Error::RunnerError(err) => error!(%err, "runner error"),
+                    Error::QueueError(err) => {
+                        error!(err = &err as &dyn std::error::Error, "queue error");
+                    }
+                    Error::RunnerError(err) => {
+                        error!(err = &err as &dyn std::error::Error, "runner error");
+                    }
                 },
             }
 

@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
     Condition, LabelSelector, ObjectMeta, OwnerReference, Time,
 };
+use kube::api::entry;
 use kube::runtime::events::Recorder;
 use kube::{Client, CustomResource, Resource};
 use kube::{ResourceExt, config};
@@ -100,7 +101,7 @@ fn conditions(_: &mut schemars::generate::SchemaGenerator) -> schemars::Schema {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Errors returned by this module.
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     TracingSetup(Box<dyn std::error::Error + Send + Sync>),
@@ -125,16 +126,28 @@ pub const FINALIZER_NAME: &str = "demo.ephemeral-roles.net/finalizer";
 pub type ReconcileResult<T, E = ReconcileError> = std::result::Result<T, E>;
 
 /// Errors returned by this module.
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
-    #[error("permanent error: {0}")]
+    #[error(transparent)]
     PermanentError(#[from] PermanentError),
 
-    #[error("transient error: {0}")]
+    #[error(transparent)]
     TransientError(#[from] TransientError),
+
+    #[error("error adding finalizer")]
+    AddFinalizer(#[source] kube::Error),
+
+    #[error("error removing finalizer")]
+    RemoveFinalizer(#[source] kube::Error),
+
+    #[error("unnamed object error")]
+    UnnamedObject,
+
+    #[error("invalid finalizer error")]
+    InvalidFinalizer,
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PermanentError {
     #[error("controller owner reference not set")]
     EmptyControllerOwnerReference,
@@ -146,18 +159,24 @@ pub enum PermanentError {
     Serde(#[from] serde_json::Error),
 }
 
-#[derive(thiserror::Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TransientError {
-    #[error("error getting namespace: {0}")]
+    #[error("error getting namespace")]
     GetNamespace(#[source] kube::Error),
 
-    #[error("error getting deployment: {0}")]
+    #[error("error deleting namespace")]
+    DeleteNamespace(#[source] kube::Error),
+
+    #[error("error getting config map")]
+    GetConfigMap(#[source] kube::Error),
+
+    #[error("error committing config map")]
+    CommitConfigMap(#[source] entry::CommitError),
+
+    #[error("error getting deployment")]
     GetDeployment(#[source] kube::Error),
 
-    #[error("error getting webpage: {0}")]
-    GetWebpage(#[source] kube::Error),
-
-    #[error("error applying {kind} to {target}: {source}")]
+    #[error("error applying {kind} to {target}")]
     Patch {
         kind: String,
         target: String,
@@ -165,16 +184,13 @@ pub enum TransientError {
         source: Box<kube::Error>,
     },
 
-    #[error("error applying {kind} status to {target}: {source}")]
+    #[error("error applying {kind} status to {target}")]
     PatchStatus {
         kind: String,
         target: String,
         #[source]
         source: Box<kube::Error>,
     },
-
-    #[error("error publishing event: {0}")]
-    PublishEvent(#[source] kube::Error),
 }
 
 pub struct Context {
