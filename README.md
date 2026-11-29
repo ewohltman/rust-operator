@@ -22,72 +22,90 @@ spec:
 
 ## Status
 
-Steps 0–10 of [`LEARN.md`](LEARN.md) are done (see its progress checklist), plus a side step that
+Steps 0–13 of [`LEARN.md`](LEARN.md) are done (see its progress checklist), plus a side step that
 packages and deploys an MVP ahead of the roadmap. What exists today:
 
 - **`Webpage` CRD** (`demo.ephemeral-roles.net/v1alpha1`, short name `wp`), defined in
-  `src/lib.rs` with a schema default for `replicas` (1, range 0–10), a 102,400-character limit
-  on `html`, and a CEL rule requiring `html` to start with `<!doctype html>`. The generated
-  manifest is committed as `manifests/crd.json`, and a unit test fails if it drifts.
-- **Shared library code**: `thiserror` error types, a `tracing` setup, the kind-context guard
-  that refuses to talk to any cluster whose context doesn't start with `kind-`, and pure
-  `desired_*` builders for the namespace, the four children, and the status, each with a unit
-  test.
+  `src/lib.rs` with a schema default for `replicas` (1, range 0–10), a 1,000,000-character
+  limit on `html`, and a CEL rule requiring `html` to start with `<!doctype html>` (any case).
+  `kubectl get wp` shows a `Ready` column. The generated manifest is committed as
+  `manifests/crd.json`, and a unit test fails if it drifts.
+- **Shared library code**: `thiserror` error types, with the controller's errors split into
+  permanent and transient ones, a `tracing` setup, the kind-context guard that refuses to talk
+  to any cluster whose context doesn't start with `kind-`, and pure `new_*` builders for the
+  namespace, the four children, and the status, each with a unit test.
 - **Exercises** for steps 2–7 in `examples/`: connecting, listing pods, server-side apply of
   a ConfigMap, the dynamic API, watchers, and reflectors. `crdgen` prints the CRD and
   `wpgen` prints a sample `Webpage`.
-- **The controller** in `src/main.rs`. For each `Webpage` named `<name>` it server-side applies,
-  as field manager `rust-operator`:
-  - a namespace `wp-<name>`, owned by the `Webpage` and labeled
-    `ephemeral-roles.net/public-gateway=true` (so its routes can attach to the shared Gateway)
-    and `linkerd.io/inject=enabled`;
+- **The controller** in `src/main.rs`, wrapped in a finalizer
+  (`demo.ephemeral-roles.net/finalizer`). For each `Webpage` `<name>` in namespace `<ns>`, it:
+  - records the `Webpage` as key `<ns>.<name>` in a shared index ConfigMap,
+    `default/webpage-index`. Every reconcile writes that one ConfigMap, so it uses a
+    read-modify-replace guarded by `resourceVersion` rather than server-side apply, and a
+    conflict just retries;
+  - rejects HTML over 1,000,000 bytes, which the character limit can miss for multi-byte
+    text: it sets `Ready=False` with reason `HtmlTooLarge`, emits one Warning Event, and waits
+    for the spec to change;
+  - server-side applies, as field manager `rust-operator`, a namespace `wp-<name>`, owned by
+    the `Webpage` and labeled `ephemeral-roles.net/public-gateway=true` (so its routes can
+    attach to the shared Gateway) and `linkerd.io/inject=enabled`;
   - then, concurrently and owned by that namespace, a ConfigMap holding the HTML, an nginx
     Deployment that mounts it, a Service on port 80, and an HTTPRoute for
     `<name>.ephemeral-roles.net` attached to the `public` Gateway in `envoy-gateway-system`
-    (listener `https-wildcard`).
+    (listener `https-wildcard`);
+  - writes `status.readyReplicas`, `status.observedGeneration`, and a `Ready` condition
+    (`Unknown`/`Waiting` until the Deployment reports, then `False`/`Progressing` or
+    `True`/`Ready`, with the page's URL as its message). The status is deterministic, so an
+    idle cluster doesn't hot-loop.
 
-  It watches those children (filtered by a managed-by label) and writes
-  `status.readyReplicas` and `status.observedGeneration`. Once the status matches the spec it
-  resyncs every 5 minutes; errors retry after 5 seconds. It runs in-cluster or, outside a
-  cluster, against a kind context only.
-- **Packaging**: a `Dockerfile` (release build on `rust:1.99.1`, distroless runtime image) and
-  manifests for the operator's namespace, a least-privilege ClusterRole (no `delete`
-  anywhere), and a single-replica `Recreate` Deployment that runs as non-root with a
-  read-only root filesystem.
+  When a `Webpage` is deleted, the finalizer removes its index entry and deletes `wp-<name>`,
+  which takes the children with it. Both steps treat "already gone" as success.
+
+  It watches the children (filtered by a managed-by label). After a successful reconcile it
+  resyncs every 5 minutes; transient errors retry after 5 seconds, and permanent ones wait for
+  a change. It uses the in-cluster config or, outside a cluster, the kubeconfig's current
+  context. The operator doesn't run the kind guard, so check your context before
+  `cargo run`.
+- **Packaging**: a `Dockerfile` (release build on `rust:1.99.1` with dependencies cached in
+  their own layer, distroless runtime image) and manifests for the operator's namespace, a
+  least-privilege ClusterRole (`delete` only on namespaces, for the finalizer), and a
+  single-replica `Recreate` Deployment that runs as non-root with a read-only root
+  filesystem.
 - **A demo page**: `static/demo.html` is an interactive diagram of how the operator serves a
   page, and `static/demo.yml` wraps it in a `Webpage` named `demo`.
 
-Known gaps in the MVP:
+Known gaps:
 
-- The namespace is cluster-scoped but its owner, the `Webpage`, is namespaced. Kubernetes
-  treats that owner reference as unresolvable, so deleting a `Webpage` leaves `wp-<name>` and
-  everything in it behind. Finalizers (step 13) will fix this.
 - The children are owned by the namespace rather than the `Webpage`, so `.owns()` never maps
-  their changes back to the `Webpage`. If the pods aren't ready yet when it reconciles, the
-  operator waits for the next change to the `Webpage` itself rather than requeueing, so
-  `readyReplicas` can stay out of date.
-- The child namespace is derived from the name alone, so two `Webpage`s with the same name in
-  different namespaces collide.
+  their changes back to the `Webpage`. If the pods aren't ready yet when it reconciles,
+  `readyReplicas` and `Ready` stay out of date until the next 5-minute resync.
+- The child namespace and hostname are derived from the name alone, so two `Webpage`s with the
+  same name in different namespaces collide, and deleting either one deletes the namespace
+  both use.
 
-Not done yet: status conditions, Events, finalizers, and related-resource watches (steps
-11–14), and the rest of production readiness (steps 15–19): integration tests, metrics,
-health probes, leader election, and CI for the image.
+Not done yet: related-resource watches (step 14) and the rest of production readiness (steps
+15–19): integration tests, metrics, health probes, leader election, and CI for the image.
 
 To try the controller on kind:
 
 ```sh
 # The HTTPRoute child needs the Gateway API CRDs:
 # https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api
+kubectl config current-context            # must print kind-*; cargo run doesn't check
 make crd                                  # regenerate manifests/crd.json
 kubectl apply -f manifests/crd.json
 cargo run                                 # the operator
 cargo run --example wpgen | kubectl apply -f -
-kubectl get webpage example               # the Webpage and its status
+kubectl wait --for=condition=Ready wp/example
+kubectl describe webpage example          # status, conditions, and Events
 kubectl get configmap,deployment,service,httproute -n wp-example   # its children
+kubectl get configmap webpage-index -n default -o jsonpath='{.data}'
 ```
 
 Nothing routes `*.ephemeral-roles.net` to a kind cluster, but
 `kubectl port-forward -n wp-example svc/example 8080:80` shows the page.
+`kubectl delete webpage example` then exercises the finalizer, which removes `wp-example` and
+the index entry.
 
 To deploy the operator in-cluster:
 
@@ -174,7 +192,8 @@ cargo test --all-features
 ```
 
 `unsafe` code is forbidden and `clippy::pedantic` is enabled, so every pedantic warning fails
-CI, in examples and tests too.
+CI, in examples and tests too. `make test` runs the tests under `cargo llvm-cov`, which you
+install with `cargo install cargo-llvm-cov`.
 
 Tests that need a cluster are marked `#[ignore]`. Once they exist, run them against kind
 with `cargo test -- --ignored`.

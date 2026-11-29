@@ -50,7 +50,7 @@ Deployment, and Service, keeps them in sync, and reports status back on the `Web
     11. Status and conditions
 - [x] 
     12. Errors, retries, and Events
-- [ ] 
+- [x] 
     13. Finalizers
 - [ ] 
     14. Watching related resources
