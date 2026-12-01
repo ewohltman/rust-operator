@@ -4,7 +4,8 @@ fn main() -> anyhow::Result<()> {
     let wp = rust_operator::Webpage::new(
         "example",
         WebpageSpec {
-            html: "<!doctype html></html>".to_string(),
+            html: Some("<!doctype html></html>".to_string()),
+            html_from: None,
             replicas: 1,
         },
     );

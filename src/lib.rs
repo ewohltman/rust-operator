@@ -12,16 +12,16 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
 };
 use kube::api::entry;
 use kube::runtime::events::Recorder;
-use kube::{Client, CustomResource, Resource};
+use kube::{Client, CustomResource, KubeSchema, Resource};
 use kube::{ResourceExt, config};
-use schemars::{JsonSchema, json_schema};
+use schemars::json_schema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tracing_subscriber::EnvFilter;
 
 /// A static web page served by nginx.
 #[derive(
-    CustomResource, Serialize, Deserialize, Default, Debug, PartialEq, Eq, Clone, JsonSchema,
+    CustomResource, Serialize, Deserialize, Default, Debug, PartialEq, Eq, Clone, KubeSchema,
 )]
 #[kube(
     group = "demo.ephemeral-roles.net",
@@ -40,17 +40,30 @@ use tracing_subscriber::EnvFilter;
         description = "Whether the resource is ready",
     )
 )]
+#[x_kube(validation = "has(self.html) != has(self.htmlFrom)")]
 #[serde(rename_all = "camelCase")]
 pub struct WebpageSpec {
-    /// The HTML document to serve as `index.html`.
+    /// An HTML document to serve as `index.html`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = MAX_HTML_BYTES))]
-    #[kube(validation = Rule::new("self.lowerAscii().startsWith('<!doctype html>')").message("not a full HTML document")
-    )]
-    pub html: String,
+    #[kube(validation = Rule::new("self.lowerAscii().startsWith('<!doctype html>')").message("not a full HTML document"))]
+    pub html: Option<String>,
+
+    /// A `ConfigMap` with a data value for `index.html`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_from: Option<HtmlFrom>,
+
     /// How many nginx pods to run at the same time.
     #[serde(default = "default_replicas")]
     #[schemars(range(min = 0, max = 10))]
     pub replicas: i32,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq, Eq, Clone, KubeSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlFrom {
+    /// The name of the `ConfigMap` with a data value for `index.html`.
+    pub config_map_name: String,
 }
 
 fn default_replicas() -> i32 {
@@ -58,7 +71,7 @@ fn default_replicas() -> i32 {
 }
 
 /// Observed state of a `Webpage`, written only by the operator.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WebpageStatus {
     /// Ready pods, as reported by the Deployment.
@@ -154,6 +167,9 @@ pub enum PermanentError {
 
     #[error("namespace not set")]
     EmptyNamespace,
+
+    #[error("no html source provided")]
+    NoHtmlSource,
 
     #[error(transparent)]
     Serde(#[from] serde_json::Error),
@@ -280,22 +296,20 @@ pub fn new_object_meta(name: &str, controller_ref: &OwnerReference) -> ObjectMet
     }
 }
 
-const INDEX_FILE: &str = "index.html";
+pub const INDEX_FILE: &str = "index.html";
 
 #[must_use]
-pub fn new_config_map(wp: &Webpage, name: &str, controller_ref: &OwnerReference) -> ConfigMap {
+pub fn new_config_map(name: &str, controller_ref: &OwnerReference, html: &str) -> ConfigMap {
     ConfigMap {
         metadata: new_object_meta(name, controller_ref),
-        data: Some(BTreeMap::from([(
-            INDEX_FILE.to_string(),
-            wp.spec.html.clone(),
-        )])),
+        data: Some(BTreeMap::from([(INDEX_FILE.to_string(), html.to_string())])),
         ..Default::default()
     }
 }
 
 const PORT_NAME: &str = "http";
 const PORT_NUMBER: i32 = 80;
+const DEFAULT_FILE_LOCATION: &str = "/usr/share/nginx/html";
 
 #[must_use]
 pub fn new_deployment(wp: &Webpage, name: &str, controller_ref: &OwnerReference) -> Deployment {
@@ -345,8 +359,6 @@ pub fn new_deployment(wp: &Webpage, name: &str, controller_ref: &OwnerReference)
         ..Default::default()
     }
 }
-
-const DEFAULT_FILE_LOCATION: &str = "/usr/share/nginx/html";
 
 #[must_use]
 pub fn new_service(name: &str, controller_ref: &OwnerReference) -> Service {
@@ -410,18 +422,66 @@ const CONDITION_STATUS_UNKNOWN: &str = "Unknown";
 const CONDITION_STATUS_TRUE: &str = "True";
 const CONDITION_STATUS_FALSE: &str = "False";
 pub const CONDITION_REASON_HTML_TOO_LARGE: &str = "HtmlTooLarge";
+pub const CONDITION_REASON_CONFIG_MAP_NOT_FOUND: &str = "ConfigMapNotFound";
+pub const CONDITION_REASON_CONFIG_MAP_KEY_NOT_FOUND: &str = "ConfigMapKeyNotFound";
 const CONDITION_REASON_WAITING: &str = "Waiting";
 const CONDITION_REASON_PROGRESSING: &str = "Progressing";
 const CONDITION_REASON_READY: &str = "Ready";
 pub const CONDITION_TYPE: &str = "Ready";
 
-/// Returns the `Ready` condition from a status, if it has one.
 #[must_use]
-pub fn ready_condition(wp_status: &WebpageStatus) -> Option<&Condition> {
-    wp_status
-        .conditions
-        .iter()
-        .find(|c| c.type_ == CONDITION_TYPE)
+pub fn new_too_large_status(
+    generation: Option<i64>,
+    wp_status: &WebpageStatus,
+    html: &str,
+) -> WebpageStatus {
+    WebpageStatus {
+        ready_replicas: 0,
+        observed_generation: generation,
+        conditions: vec![new_condition(
+            generation,
+            ready_condition(wp_status),
+            CONDITION_STATUS_FALSE.to_string(),
+            CONDITION_REASON_HTML_TOO_LARGE.to_string(),
+            format!("html is {} bytes, max {MAX_HTML_BYTES}", html.len()),
+        )],
+    }
+}
+
+#[must_use]
+pub fn new_config_map_not_found_status(
+    generation: Option<i64>,
+    wp_status: &WebpageStatus,
+) -> WebpageStatus {
+    WebpageStatus {
+        ready_replicas: 0,
+        observed_generation: generation,
+        conditions: vec![new_condition(
+            generation,
+            ready_condition(wp_status),
+            CONDITION_STATUS_FALSE.to_string(),
+            CONDITION_REASON_CONFIG_MAP_NOT_FOUND.to_string(),
+            "waiting for config map".to_string(),
+        )],
+    }
+}
+
+#[must_use]
+pub fn new_config_map_key_not_found_status(
+    generation: Option<i64>,
+    wp_status: &WebpageStatus,
+) -> WebpageStatus {
+    WebpageStatus {
+        ready_replicas: 0,
+        observed_generation: generation,
+        conditions: vec![new_condition(
+            generation,
+            ready_condition(wp_status),
+            CONDITION_STATUS_FALSE.to_string(),
+            CONDITION_REASON_CONFIG_MAP_KEY_NOT_FOUND.to_string(),
+            "waiting for config map key".to_string(),
+        )],
+    }
 }
 
 #[must_use]
@@ -452,19 +512,26 @@ pub fn new_status(
     }
 }
 
+/// Returns the `Ready` condition from a status, if it has one.
 #[must_use]
-pub fn new_too_large_status(wp: &Webpage, wp_status: &WebpageStatus) -> WebpageStatus {
-    WebpageStatus {
-        ready_replicas: 0,
-        observed_generation: wp.metadata.generation,
-        conditions: vec![new_condition(
-            wp.metadata.generation,
-            ready_condition(wp_status),
-            CONDITION_STATUS_FALSE.to_string(),
-            CONDITION_REASON_HTML_TOO_LARGE.to_string(),
-            format!("html is {} bytes, max {MAX_HTML_BYTES}", wp.spec.html.len()),
-        )],
+pub fn ready_condition(wp_status: &WebpageStatus) -> Option<&Condition> {
+    wp_status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == CONDITION_TYPE)
+}
+
+#[must_use]
+pub fn references(wp: &Webpage, cm: &ConfigMap) -> bool {
+    if cm.namespace() != wp.namespace() {
+        return false;
     }
+
+    if let Some(html_from) = &wp.spec.html_from {
+        return cm.name_any() == html_from.config_map_name;
+    }
+
+    false
 }
 
 fn new_condition(
@@ -548,7 +615,7 @@ mod tests {
     fn test_new_config_map() {
         let (wp, controller_ref) = new_webpage_controller_ref();
         let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
-        let cm = new_config_map(&wp, NAME, &owner_ref);
+        let cm = new_config_map(NAME, &owner_ref, &wp.spec.html.unwrap());
         assert_eq!(cm.data.unwrap().get(INDEX_FILE).unwrap(), EXPECTED_HTML);
     }
 
@@ -681,12 +748,30 @@ mod tests {
 
     #[test]
     fn test_new_too_large_status() {
-        let (mut wp, _) = new_webpage_controller_ref();
-        wp.metadata.generation = Some(GENERATION);
-
-        let status = new_too_large_status(&wp, &WebpageStatus::default());
+        let status = new_too_large_status(Some(GENERATION), &WebpageStatus::default(), "");
         assert_eq!(status.conditions[0].status, CONDITION_STATUS_FALSE);
         assert_eq!(status.conditions[0].reason, CONDITION_REASON_HTML_TOO_LARGE);
+    }
+
+    #[test]
+    fn test_new_config_map_not_found_status() {
+        let status = new_config_map_not_found_status(Some(GENERATION), &WebpageStatus::default());
+        assert_eq!(status.conditions[0].status, CONDITION_STATUS_FALSE);
+        assert_eq!(
+            status.conditions[0].reason,
+            CONDITION_REASON_CONFIG_MAP_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn test_new_config_map_key_not_found_status() {
+        let status =
+            new_config_map_key_not_found_status(Some(GENERATION), &WebpageStatus::default());
+        assert_eq!(status.conditions[0].status, CONDITION_STATUS_FALSE);
+        assert_eq!(
+            status.conditions[0].reason,
+            CONDITION_REASON_CONFIG_MAP_KEY_NOT_FOUND
+        );
     }
 
     #[test]
@@ -727,6 +812,42 @@ mod tests {
         assert_ne!(flipped.last_transition_time, old_time);
     }
 
+    #[test]
+    fn test_references() {
+        const NAMESPACE: &str = "test-namespace";
+        const CM_NAME: &str = "test-html";
+
+        let new_cm = |namespace: &str, name: &str| ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(namespace.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let (mut wp, _) = new_webpage_controller_ref();
+        wp.metadata.namespace = Some(NAMESPACE.to_string());
+        assert!(
+            !references(&wp, &new_cm(NAMESPACE, CM_NAME)),
+            "inline html refers to no ConfigMap"
+        );
+
+        wp.spec.html = None;
+        wp.spec.html_from = Some(HtmlFrom {
+            config_map_name: CM_NAME.to_string(),
+        });
+        assert!(references(&wp, &new_cm(NAMESPACE, CM_NAME)));
+        assert!(
+            !references(&wp, &new_cm("other-namespace", CM_NAME)),
+            "same name in another namespace"
+        );
+        assert!(
+            !references(&wp, &new_cm(NAMESPACE, "other-name")),
+            "another ConfigMap in the same namespace"
+        );
+    }
+
     fn new_deployment_status(
         observed_generation: Option<i64>,
         ready_replicas: Option<i32>,
@@ -742,8 +863,9 @@ mod tests {
         let mut wp = Webpage::new(
             NAME,
             WebpageSpec {
-                html: EXPECTED_HTML.to_string(),
+                html: Some(EXPECTED_HTML.to_string()),
                 replicas: EXPECTED_REPLICAS,
+                ..Default::default()
             },
         );
         wp.metadata.uid = Some(UID.to_string());
