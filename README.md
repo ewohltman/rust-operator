@@ -3,8 +3,8 @@
 A Kubernetes operator written in Rust with [kube-rs](https://kube.rs), built one step at a
 time as a way of learning both.
 
-The target is a **`Webpage` operator**. You create a `Webpage` resource containing some HTML,
-and the operator serves it with nginx at `https://<name>.ephemeral-roles.net/`. It creates a
+The target is a **`Webpage` operator**. You create a `Webpage` resource containing some HTML, or
+naming a ConfigMap that holds it, and the operator serves it with nginx at `https://<name>.ephemeral-roles.net/`. It creates a
 namespace holding a ConfigMap, a Deployment, a Service, and a Gateway API HTTPRoute, keeps them in
 sync with the resource, and reports status back on it.
 
@@ -22,13 +22,15 @@ spec:
 
 ## Status
 
-Steps 0–13 of [`LEARN.md`](LEARN.md) are done (see its progress checklist), plus a side step that
+Steps 0–14 of [`LEARN.md`](LEARN.md) are done (see its progress checklist), plus a side step that
 packages and deploys an MVP ahead of the roadmap. What exists today:
 
 - **`Webpage` CRD** (`demo.ephemeral-roles.net/v1alpha1`, short name `wp`), defined in
-  `src/lib.rs` with a schema default for `replicas` (1, range 0–10), a 1,000,000-character
-  limit on `html`, and a CEL rule requiring `html` to start with `<!doctype html>` (any case).
-  `kubectl get wp` shows a `Ready` column. The generated manifest is committed as
+  `src/lib.rs`. The page comes from exactly one of `spec.html` (inline) or
+  `spec.htmlFrom.configMapName` (the `index.html` key of a ConfigMap in the `Webpage`'s
+  namespace), enforced by a CEL rule. `replicas` defaults to 1 (range 0–10). Inline `html` has a
+  1,000,000-character limit and a CEL rule requiring it to start with `<!doctype html>` (any
+  case). `kubectl get wp` shows a `Ready` column. The generated manifest is committed as
   `manifests/crd.json`, and a unit test fails if it drifts.
 - **Shared library code**: `thiserror` error types, with the controller's errors split into
   permanent and transient ones, a `tracing` setup, the kind-context guard that refuses to talk
@@ -43,12 +45,15 @@ packages and deploys an MVP ahead of the roadmap. What exists today:
     `default/webpage-index`. Every reconcile writes that one ConfigMap, so it uses a
     read-modify-replace guarded by `resourceVersion` rather than server-side apply, and a
     conflict just retries;
-  - rejects HTML over 1,000,000 bytes, which the character limit can miss for multi-byte
+  - rejects inline HTML over 1,000,000 bytes, which the character limit can miss for multi-byte
     text: it sets `Ready=False` with reason `HtmlTooLarge`, emits one Warning Event, and waits
     for the spec to change;
   - server-side applies, as field manager `rust-operator`, a namespace `wp-<name>`, owned by
     the `Webpage` and labeled `ephemeral-roles.net/public-gateway=true` (so its routes can
     attach to the shared Gateway) and `linkerd.io/inject=enabled`;
+  - for `htmlFrom`, reads the named ConfigMap. If it or its `index.html` key is missing, it sets
+    `Ready=False` with reason `ConfigMapNotFound` or `ConfigMapKeyNotFound` and waits for a
+    change instead of retrying;
   - then, concurrently and owned by that namespace, a ConfigMap holding the HTML, an nginx
     Deployment that mounts it, a Service on port 80, and an HTTPRoute for
     `<name>.ephemeral-roles.net` attached to the `public` Gateway in `envoy-gateway-system`
@@ -61,10 +66,13 @@ packages and deploys an MVP ahead of the roadmap. What exists today:
   When a `Webpage` is deleted, the finalizer removes its index entry and deletes `wp-<name>`,
   which takes the children with it. Both steps treat "already gone" as success.
 
-  It watches the children (filtered by a managed-by label). After a successful reconcile it
-  resyncs every 5 minutes; transient errors retry after 5 seconds, and permanent ones wait for
-  a change. It uses the in-cluster config or, outside a cluster, the kubeconfig's current
-  context. The operator doesn't run the kind guard, so check your context before
+  It watches the children (filtered by a managed-by label) and ConfigMaps. A ConfigMap change
+  reconciles every `Webpage` in the same namespace whose `htmlFrom` names it, found through the
+  controller's own cache, so editing that ConfigMap updates the page without touching the
+  `Webpage`. After a successful reconcile it resyncs every 5 minutes; transient errors retry
+  after 5 seconds, and permanent ones wait for a change. It uses the in-cluster config or,
+  outside a cluster, the kubeconfig's current context. The operator doesn't run the kind guard,
+  so check your context before
   `cargo run`.
 - **Packaging**: a `Dockerfile` (release build on `rust:1.99.1` with dependencies cached in
   their own layer, distroless runtime image) and manifests for the operator's namespace, a
@@ -83,8 +91,7 @@ Known gaps:
   same name in different namespaces collide, and deleting either one deletes the namespace
   both use.
 
-Not done yet: related-resource watches (step 14) and the rest of production readiness (steps
-15–19): integration tests, metrics, health probes, leader election, and CI for the image.
+Not done yet: production readiness (steps 15–19): integration tests, metrics, health probes, leader election, and CI for the image.
 
 To try the controller on kind:
 

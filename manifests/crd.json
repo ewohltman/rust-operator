@@ -34,9 +34,24 @@
                 "description": "A static web page served by nginx.",
                 "properties": {
                   "html": {
-                    "description": "The HTML document to serve as `index.html`.",
+                    "description": "An HTML document to serve as `index.html`.",
                     "maxLength": 1000000,
+                    "nullable": true,
                     "type": "string"
+                  },
+                  "htmlFrom": {
+                    "description": "A `ConfigMap` with a data value for `index.html`.",
+                    "nullable": true,
+                    "properties": {
+                      "configMapName": {
+                        "description": "The name of the `ConfigMap` with a data value for `index.html`.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "configMapName"
+                    ],
+                    "type": "object"
                   },
                   "replicas": {
                     "default": 1,
@@ -47,10 +62,12 @@
                     "type": "integer"
                   }
                 },
-                "required": [
-                  "html"
-                ],
-                "type": "object"
+                "type": "object",
+                "x-kubernetes-validations": [
+                  {
+                    "rule": "has(self.html) != has(self.htmlFrom)"
+                  }
+                ]
               },
               "status": {
                 "description": "Observed state of a `Webpage`, written only by the operator.",

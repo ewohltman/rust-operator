@@ -9,12 +9,14 @@ use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Error};
 use kube::runtime::events::{Event, EventType, Recorder};
 use kube::runtime::finalizer::Event::{Apply, Cleanup};
+use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{Controller, finalizer, watcher};
 use kube::{Api, Client, Resource, ResourceExt};
 use rust_operator::{
-    CONDITION_REASON_HTML_TOO_LARGE, Context, FINALIZER_NAME, MANAGER, PermanentError,
-    ReconcileError, ReconcileResult, TransientError, Webpage, WebpageStatus, new_status,
-    ready_condition,
+    CONDITION_REASON_HTML_TOO_LARGE, Context, FINALIZER_NAME, INDEX_FILE, MANAGER, PermanentError,
+    ReconcileError, ReconcileResult, TransientError, Webpage, WebpageStatus,
+    new_config_map_key_not_found_status, new_config_map_not_found_status, new_status,
+    ready_condition, references,
 };
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -101,12 +103,17 @@ async fn apply(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
         .controller_owner_ref(&())
         .ok_or(PermanentError::EmptyControllerOwnerReference)?;
 
+    let (action, html) = get_html(wp, &wp_status, ctx, &namespace, &name, &params).await?;
+    if let Some(action) = action {
+        return Ok(action);
+    }
+
     let results: [Result<(), ReconcileError>; 4] = tokio::join!(
         apply_resource(
             Api::<ConfigMap>::namespaced(ctx.client.clone(), &target_ns_name),
             &name,
             &params,
-            rust_operator::new_config_map(wp, &name, &owner_ref),
+            rust_operator::new_config_map(&name, &owner_ref, &html),
         ),
         apply_resource(
             Api::<Deployment>::namespaced(ctx.client.clone(), &target_ns_name),
@@ -150,6 +157,59 @@ async fn apply(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
     .await?;
 
     Ok(Action::requeue(Duration::from_secs(300)))
+}
+
+async fn get_html(
+    wp: &Webpage,
+    wp_status: &WebpageStatus,
+    ctx: &Context,
+    namespace: &str,
+    name: &str,
+    params: &PatchParams,
+) -> Result<(Option<Action>, String), ReconcileError> {
+    let wp_api = Api::<Webpage>::namespaced(ctx.client.clone(), namespace);
+
+    let Some(html) = wp.spec.html.as_ref() else {
+        if let Some(html_from) = wp.spec.html_from.as_ref() {
+            return match Api::<ConfigMap>::namespaced(ctx.client.clone(), namespace)
+                .get(&html_from.config_map_name)
+                .await
+            {
+                Ok(cm) => {
+                    if let Some(data) = cm.data
+                        && let Some(html) = data.get(INDEX_FILE)
+                    {
+                        return Ok((None, html.clone()));
+                    }
+
+                    apply_status::<Webpage, WebpageStatus>(
+                        wp_api,
+                        name,
+                        params,
+                        new_config_map_key_not_found_status(wp.metadata.generation, wp_status),
+                    )
+                    .await?;
+
+                    Ok((Some(Action::await_change()), String::new()))
+                }
+                Err(kube::Error::Api(status)) if status.is_not_found() => {
+                    apply_status::<Webpage, WebpageStatus>(
+                        wp_api,
+                        name,
+                        params,
+                        new_config_map_not_found_status(wp.metadata.generation, wp_status),
+                    )
+                    .await?;
+
+                    Ok((Some(Action::await_change()), String::new()))
+                }
+                Err(err) => Err(TransientError::GetConfigMap(err))?,
+            };
+        }
+        Err(PermanentError::NoHtmlSource)?
+    };
+
+    Ok((None, html.clone()))
 }
 
 async fn cleanup(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
@@ -320,19 +380,27 @@ async fn check_max_bytes(
     params: &PatchParams,
     wp_status: &WebpageStatus,
 ) -> ReconcileResult<Option<Action>> {
-    if wp.spec.html.len() > rust_operator::MAX_HTML_BYTES {
-        apply_status::<Webpage, WebpageStatus>(
-            wp_api,
-            name,
-            params,
-            rust_operator::new_too_large_status(wp, wp_status),
-        )
-        .await?;
+    match wp.spec.html {
+        None => Ok(None),
+        Some(ref html) => {
+            if html.len() <= rust_operator::MAX_HTML_BYTES {
+                return Ok(None);
+            }
 
-        let was_too_large =
-            ready_condition(wp_status).is_some_and(|c| c.reason == CONDITION_REASON_HTML_TOO_LARGE);
+            if ready_condition(wp_status)
+                .is_some_and(|c| c.reason == CONDITION_REASON_HTML_TOO_LARGE)
+            {
+                return Ok(Some(Action::await_change()));
+            }
 
-        if !was_too_large {
+            apply_status::<Webpage, WebpageStatus>(
+                wp_api,
+                name,
+                params,
+                rust_operator::new_too_large_status(wp.metadata.generation, wp_status, html),
+            )
+            .await?;
+
             ctx.recorder
                 .publish(
                     &Event {
@@ -340,7 +408,7 @@ async fn check_max_bytes(
                         reason: CONDITION_REASON_HTML_TOO_LARGE.to_string(),
                         note: Some(format!(
                             "html is {} bytes, max {}",
-                            wp.spec.html.len(),
+                            html.len(),
                             rust_operator::MAX_HTML_BYTES
                         )),
                         action: "Reconcile".to_string(),
@@ -350,12 +418,10 @@ async fn check_max_bytes(
                 )
                 .await
                 .unwrap_or_else(|err| warn!(%err, "error publishing event"));
+
+            Ok(Some(Action::await_change()))
         }
-
-        return Ok(Some(Action::await_change()));
     }
-
-    Ok(None)
 }
 
 #[tokio::main]
@@ -380,43 +446,54 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    Controller::new(api, watcher::Config::default())
+    let ctrl = Controller::new(api, watcher::Config::default())
         .shutdown_on_signal()
         .owns(Api::<Namespace>::all(client.clone()), config.clone())
         .owns(Api::<ConfigMap>::all(client.clone()), config.clone())
         .owns(Api::<Deployment>::all(client.clone()), config.clone())
         .owns(Api::<Service>::all(client.clone()), config.clone())
-        .owns(Api::<HttpRoute>::all(client.clone()), config)
-        .run(
-            reconcile,
-            error_policy,
-            Arc::new(Context {
-                recorder: Recorder::new(client.clone(), MANAGER.into()),
-                client,
-            }),
-        )
-        .for_each(|result| {
-            match result {
-                Ok((obj_ref, action)) => {
-                    info!(obj_ref = %obj_ref, action = ?action, "reconcile complete");
-                }
-                Err(err) => match err {
-                    Error::ObjectNotFound(obj_ref) => debug!(%obj_ref, "object not found"),
-                    Error::ReconcilerFailed(err, obj_ref) => {
-                        error!(%obj_ref, err = &err as &dyn std::error::Error, "reconcile error");
-                    }
-                    Error::QueueError(err) => {
-                        error!(err = &err as &dyn std::error::Error, "queue error");
-                    }
-                    Error::RunnerError(err) => {
-                        error!(err = &err as &dyn std::error::Error, "runner error");
-                    }
-                },
-            }
+        .owns(Api::<HttpRoute>::all(client.clone()), config);
+    let store = ctrl.store();
 
-            futures::future::ready(())
-        })
-        .await;
+    // No label selector: the ConfigMaps that `htmlFrom` names belong to users, not the operator.
+    let all = watcher::Config::default();
+    ctrl.watches(Api::<ConfigMap>::all(client.clone()), all, move |cm| {
+        store
+            .state()
+            .into_iter()
+            .filter(move |wp| references(wp, &cm))
+            .map(|wp| ObjectRef::from(&*wp))
+    })
+    .run(
+        reconcile,
+        error_policy,
+        Arc::new(Context {
+            recorder: Recorder::new(client.clone(), MANAGER.into()),
+            client,
+        }),
+    )
+    .for_each(|result| {
+        match result {
+            Ok((obj_ref, action)) => {
+                info!(obj_ref = %obj_ref, action = ?action, "reconcile complete");
+            }
+            Err(err) => match err {
+                Error::ObjectNotFound(obj_ref) => debug!(%obj_ref, "object not found"),
+                Error::ReconcilerFailed(err, obj_ref) => {
+                    error!(%obj_ref, err = &err as &dyn std::error::Error, "reconcile error");
+                }
+                Error::QueueError(err) => {
+                    error!(err = &err as &dyn std::error::Error, "queue error");
+                }
+                Error::RunnerError(err) => {
+                    error!(err = &err as &dyn std::error::Error, "runner error");
+                }
+            },
+        }
+
+        futures::future::ready(())
+    })
+    .await;
 
     Ok(())
 }

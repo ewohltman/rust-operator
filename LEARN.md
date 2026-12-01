@@ -52,7 +52,7 @@ Deployment, and Service, keeps them in sync, and reports status back on the `Web
     12. Errors, retries, and Events
 - [x] 
     13. Finalizers
-- [ ] 
+- [x] 
     14. Watching related resources
 - [ ] 
     15. Testing the reconciler
