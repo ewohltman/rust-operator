@@ -2,21 +2,18 @@ use futures::StreamExt;
 use gateway_api::httproutes::HttpRoute;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Service};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use k8s_openapi::serde::Serialize;
 use kube::api::entry::Entry;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{Action, Error};
 use kube::runtime::events::{Event, EventType, Recorder};
 use kube::runtime::finalizer::Event::{Apply, Cleanup};
-use kube::runtime::reflector::ObjectRef;
 use kube::runtime::{Controller, finalizer, watcher};
 use kube::{Api, Client, Resource, ResourceExt};
 use rust_operator::{
-    CONDITION_REASON_HTML_TOO_LARGE, Context, FINALIZER_NAME, INDEX_FILE, MANAGER, PermanentError,
-    ReconcileError, ReconcileResult, TransientError, Webpage, WebpageStatus,
-    new_config_map_key_not_found_status, new_config_map_not_found_status, new_status,
-    ready_condition, references,
+    Context, FINALIZER_NAME, INDEX_FILE, MANAGER, PermanentError, ReconcileError, ReconcileResult,
+    TransientError, Webpage, WebpageStatus, created_by, new_config_map_key_not_found_status,
+    new_config_map_not_found_status, new_status, ready_condition, references,
 };
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -69,7 +66,7 @@ fn error_policy(_wp: Arc<Webpage>, err: &ReconcileError, _ctx: Arc<Context>) -> 
 async fn apply(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
     info!("apply");
 
-    let (namespace, name, controller_ref) = namespace_name_ref(wp)?;
+    let (namespace, name) = namespace_name(wp)?;
 
     register(ctx, &namespace, &name).await?;
 
@@ -83,21 +80,32 @@ async fn apply(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
         return Ok(action);
     }
 
-    let target_ns = rust_operator::new_namespace(&name, &controller_ref);
+    let target_ns = rust_operator::new_namespace(&namespace, &name);
     let target_ns_name = target_ns.name_any();
+    let ns_api = Api::<Namespace>::all(ctx.client.clone());
 
-    apply_resource(
-        Api::<Namespace>::all(ctx.client.clone()),
-        &target_ns_name,
-        &params,
-        target_ns,
-    )
-    .await?;
+    // Create, not apply: only one Webpage can create `wp-<name>`, so only one binds the URL.
+    // shortcut: create co-owns the fields it sets, so apply won't prune a label later dropped
+    // from `new_namespace`; remove such a label by hand.
+    let post_params = PostParams {
+        field_manager: Some(MANAGER.to_string()),
+        ..Default::default()
+    };
+    let ns = match ns_api.create(&post_params, &target_ns).await {
+        Ok(ns) => ns,
+        Err(kube::Error::Api(status)) if status.is_already_exists() => ns_api
+            .get(&target_ns_name)
+            .await
+            .map_err(TransientError::GetNamespace)?,
+        Err(err) => Err(TransientError::CreateNamespace(err))?,
+    };
 
-    let ns = Api::<Namespace>::all(ctx.client.clone())
-        .get(&target_ns_name)
-        .await
-        .map_err(TransientError::GetNamespace)?;
+    if !rust_operator::is_bound_by(&ns, wp) {
+        let status = rust_operator::new_url_in_use_status(wp, &wp_status, &ns);
+        return reject(wp, ctx, wp_api, &name, &params, &wp_status, status).await;
+    }
+
+    apply_resource(ns_api, &target_ns_name, &params, target_ns).await?;
 
     let owner_ref = ns
         .controller_owner_ref(&())
@@ -213,13 +221,23 @@ async fn get_html(
 }
 
 async fn cleanup(wp: &Webpage, ctx: &Context) -> ReconcileResult<Action> {
-    let (namespace, name, controller_ref) = namespace_name_ref(wp)?;
+    let (namespace, name) = namespace_name(wp)?;
     deregister(ctx, &namespace, &name).await?;
 
-    let target_ns = rust_operator::new_namespace(&name, &controller_ref);
-    let target_ns_name = target_ns.name_any();
+    let target_ns_name = rust_operator::new_namespace(&namespace, &name).name_any();
+    let ns_api = Api::<Namespace>::all(ctx.client.clone());
 
-    match Api::<Namespace>::all(ctx.client.clone())
+    // A Webpage waiting for its URL must not delete the Namespace of the one bound to it.
+    match ns_api
+        .get_opt(&target_ns_name)
+        .await
+        .map_err(TransientError::GetNamespace)?
+    {
+        Some(ns) if rust_operator::is_bound_by(&ns, wp) => {}
+        _ => return Ok(Action::await_change()),
+    }
+
+    match ns_api
         .delete(&target_ns_name, &DeleteParams::default())
         .await
     {
@@ -291,15 +309,11 @@ where
     Ok(())
 }
 
-fn namespace_name_ref(wp: &Webpage) -> Result<(String, String, OwnerReference), PermanentError> {
-    let controller_ref = wp
-        .controller_owner_ref(&())
-        .ok_or(PermanentError::EmptyControllerOwnerReference)?;
-
+fn namespace_name(wp: &Webpage) -> Result<(String, String), PermanentError> {
     let namespace = ResourceExt::namespace(wp).ok_or(PermanentError::EmptyNamespace)?;
     let name = wp.name_any();
 
-    Ok((namespace, name, controller_ref))
+    Ok((namespace, name))
 }
 
 fn target(ns: Option<&str>, name: &str) -> String {
@@ -380,48 +394,49 @@ async fn check_max_bytes(
     params: &PatchParams,
     wp_status: &WebpageStatus,
 ) -> ReconcileResult<Option<Action>> {
-    match wp.spec.html {
-        None => Ok(None),
-        Some(ref html) => {
-            if html.len() <= rust_operator::MAX_HTML_BYTES {
-                return Ok(None);
-            }
-
-            if ready_condition(wp_status)
-                .is_some_and(|c| c.reason == CONDITION_REASON_HTML_TOO_LARGE)
-            {
-                return Ok(Some(Action::await_change()));
-            }
-
-            apply_status::<Webpage, WebpageStatus>(
-                wp_api,
-                name,
-                params,
-                rust_operator::new_too_large_status(wp.metadata.generation, wp_status, html),
-            )
-            .await?;
-
-            ctx.recorder
-                .publish(
-                    &Event {
-                        type_: EventType::Warning,
-                        reason: CONDITION_REASON_HTML_TOO_LARGE.to_string(),
-                        note: Some(format!(
-                            "html is {} bytes, max {}",
-                            html.len(),
-                            rust_operator::MAX_HTML_BYTES
-                        )),
-                        action: "Reconcile".to_string(),
-                        secondary: None,
-                    },
-                    &wp.object_ref(&()),
-                )
-                .await
-                .unwrap_or_else(|err| warn!(%err, "error publishing event"));
-
-            Ok(Some(Action::await_change()))
+    match &wp.spec.html {
+        Some(html) if html.len() > rust_operator::MAX_HTML_BYTES => {
+            let status =
+                rust_operator::new_too_large_status(wp.metadata.generation, wp_status, html);
+            Ok(Some(
+                reject(wp, ctx, wp_api, name, params, wp_status, status).await?,
+            ))
         }
+        _ => Ok(None),
     }
+}
+
+/// Writes a `Ready=False` status, emits its condition as a Warning Event, and waits for a change.
+/// Does neither when the status is already set, so repeated reconciles don't repeat the Event.
+async fn reject(
+    wp: &Webpage,
+    ctx: &Context,
+    wp_api: Api<Webpage>,
+    name: &str,
+    params: &PatchParams,
+    wp_status: &WebpageStatus,
+    status: WebpageStatus,
+) -> ReconcileResult<Action> {
+    if *wp_status != status
+        && let Some(condition) = ready_condition(&status)
+    {
+        let event = Event {
+            type_: EventType::Warning,
+            reason: condition.reason.clone(),
+            note: Some(condition.message.clone()),
+            action: "Reconcile".to_string(),
+            secondary: None,
+        };
+
+        apply_status::<Webpage, WebpageStatus>(wp_api, name, params, status).await?;
+
+        ctx.recorder
+            .publish(&event, &wp.object_ref(&()))
+            .await
+            .unwrap_or_else(|err| warn!(%err, "error publishing event"));
+    }
+
+    Ok(Action::await_change())
 }
 
 #[tokio::main]
@@ -446,24 +461,45 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let ctrl = Controller::new(api, watcher::Config::default())
-        .shutdown_on_signal()
-        .owns(Api::<Namespace>::all(client.clone()), config.clone())
-        .owns(Api::<ConfigMap>::all(client.clone()), config.clone())
-        .owns(Api::<Deployment>::all(client.clone()), config.clone())
-        .owns(Api::<Service>::all(client.clone()), config.clone())
-        .owns(Api::<HttpRoute>::all(client.clone()), config);
+    // `.owns()` can't map children back: the Namespace is cluster-scoped and everything else is
+    // owned by the new Namespace, so children map to their Webpage by name instead.
+    let ctrl = Controller::new(api, watcher::Config::default()).shutdown_on_signal();
     let store = ctrl.store();
-
-    // No label selector: the ConfigMaps that `htmlFrom` names belong to users, not the operator.
-    let all = watcher::Config::default();
-    ctrl.watches(Api::<ConfigMap>::all(client.clone()), all, move |cm| {
-        store
-            .state()
-            .into_iter()
-            .filter(move |wp| references(wp, &cm))
-            .map(|wp| ObjectRef::from(&*wp))
-    })
+    let ns_store = store.clone();
+    let cm_store = store.clone();
+    let dep_store = store.clone();
+    let svc_store = store.clone();
+    let hr_store = store.clone();
+    ctrl.watches(
+        Api::<Namespace>::all(client.clone()),
+        config.clone(),
+        move |ns| created_by(&ns_store, &ns.metadata),
+    )
+    .watches(
+        Api::<ConfigMap>::all(client.clone()),
+        // No label selector: the ConfigMaps that `htmlFrom` names belong to users, not the operator.
+        watcher::Config::default(),
+        move |cm| {
+            let mut refs = created_by(&cm_store, &cm.metadata);
+            refs.extend(references(&cm_store, &cm));
+            refs
+        },
+    )
+    .watches(
+        Api::<Deployment>::all(client.clone()),
+        config.clone(),
+        move |dep| created_by(&dep_store, &dep.metadata),
+    )
+    .watches(
+        Api::<Service>::all(client.clone()),
+        config.clone(),
+        move |svc| created_by(&svc_store, &svc.metadata),
+    )
+    .watches(
+        Api::<HttpRoute>::all(client.clone()),
+        config.clone(),
+        move |hr| created_by(&hr_store, &hr.metadata),
+    )
     .run(
         reconcile,
         error_policy,

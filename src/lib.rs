@@ -12,7 +12,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
 };
 use kube::api::entry;
 use kube::runtime::events::Recorder;
-use kube::{Client, CustomResource, KubeSchema, Resource};
+use kube::runtime::reflector::{ObjectRef, Store};
+use kube::{Client, CustomResource, KubeSchema};
 use kube::{ResourceExt, config};
 use schemars::json_schema;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,10 @@ use tracing_subscriber::EnvFilter;
     shortname = "wp",
     derive = "PartialEq",
     derive = "Default",
+    // the name is the URL's first label and goes into the `wp-<name>` Namespace (63 characters)
+    // and the `webpage-<name>` instance label (63 characters)
+    validation = Rule::new("self.metadata.name.size() <= 55 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')")
+        .message("name must be at most 55 lowercase letters, digits and '-', starting and ending with a letter or digit"),
     printcolumn(
         name = "Ready",
         type_ = "string",
@@ -180,6 +185,9 @@ pub enum TransientError {
     #[error("error getting namespace")]
     GetNamespace(#[source] kube::Error),
 
+    #[error("error creating namespace")]
+    CreateNamespace(#[source] kube::Error),
+
     #[error("error deleting namespace")]
     DeleteNamespace(#[source] kube::Error),
 
@@ -268,22 +276,39 @@ const WP_NAMESPACE_PREFIX: &str = "wp";
 
 const PUBLIC_GATEWAY_LABEL: &str = "ephemeral-roles.net/public-gateway";
 
+/// On a `wp-<name>` Namespace: the namespace of the Webpage `<name>` bound to its URL.
+const BOUND_NAMESPACE_LABEL: &str = "demo.ephemeral-roles.net/bound-namespace";
+
+/// The `wp-<name>` Namespace of the Webpage `namespace/name`. Its name is unique cluster-wide, so
+/// whoever creates it binds `https://<name>.ephemeral-roles.net`.
 #[must_use]
-pub fn new_namespace(name: &str, controller_ref: &OwnerReference) -> Namespace {
+pub fn new_namespace(namespace: &str, name: &str) -> Namespace {
     let mut labels = new_match_labels(name);
     labels.insert(PUBLIC_GATEWAY_LABEL.to_string(), "true".to_string());
     labels.insert("linkerd.io/inject".to_string(), "enabled".to_string());
+    labels.insert(BOUND_NAMESPACE_LABEL.to_string(), namespace.to_string());
 
     Namespace {
         metadata: ObjectMeta {
-            name: Some(format!("{WP_NAMESPACE_PREFIX}-{name}")),
+            name: Some(target_namespace(name)),
             labels: Some(labels),
-            owner_references: Some(vec![controller_ref.clone()]),
             ..Default::default()
         },
         spec: Some(NamespaceSpec::default()),
         ..Default::default()
     }
+}
+
+/// Whether `wp` is the Webpage bound to the URL of `ns`, its `wp-<name>` Namespace. A Namespace
+/// without the label is never adopted: one made before the label gets it by hand.
+#[must_use]
+pub fn is_bound_by(ns: &Namespace, wp: &Webpage) -> bool {
+    wp.namespace()
+        .is_some_and(|wp_ns| ns.labels().get(BOUND_NAMESPACE_LABEL) == Some(&wp_ns))
+}
+
+fn target_namespace(name: &str) -> String {
+    format!("{WP_NAMESPACE_PREFIX}-{name}")
 }
 
 #[must_use]
@@ -424,6 +449,7 @@ const CONDITION_STATUS_FALSE: &str = "False";
 pub const CONDITION_REASON_HTML_TOO_LARGE: &str = "HtmlTooLarge";
 pub const CONDITION_REASON_CONFIG_MAP_NOT_FOUND: &str = "ConfigMapNotFound";
 pub const CONDITION_REASON_CONFIG_MAP_KEY_NOT_FOUND: &str = "ConfigMapKeyNotFound";
+pub const CONDITION_REASON_URL_IN_USE: &str = "UrlInUse";
 const CONDITION_REASON_WAITING: &str = "Waiting";
 const CONDITION_REASON_PROGRESSING: &str = "Progressing";
 const CONDITION_REASON_READY: &str = "Ready";
@@ -484,6 +510,32 @@ pub fn new_config_map_key_not_found_status(
     }
 }
 
+/// The status of a Webpage whose URL is bound to the Webpage of `ns`, its `wp-<name>` Namespace.
+#[must_use]
+pub fn new_url_in_use_status(
+    wp: &Webpage,
+    wp_status: &WebpageStatus,
+    ns: &Namespace,
+) -> WebpageStatus {
+    let name = wp.name_any();
+    let holder = ns.labels().get(BOUND_NAMESPACE_LABEL).map_or_else(
+        || "another Webpage".to_string(),
+        |ns| format!("Webpage {ns}/{name}"),
+    );
+
+    WebpageStatus {
+        ready_replicas: 0,
+        observed_generation: wp.metadata.generation,
+        conditions: vec![new_condition(
+            wp.metadata.generation,
+            ready_condition(wp_status),
+            CONDITION_STATUS_FALSE.to_string(),
+            CONDITION_REASON_URL_IN_USE.to_string(),
+            format!("https://{name}.ephemeral-roles.net is already bound to {holder}"),
+        )],
+    }
+}
+
 #[must_use]
 pub fn new_status(
     wp: &Webpage,
@@ -521,17 +573,45 @@ pub fn ready_condition(wp_status: &WebpageStatus) -> Option<&Condition> {
         .find(|c| c.type_ == CONDITION_TYPE)
 }
 
+/// The Webpages named `<name>` for a `wp-<name>` Namespace (cluster-scoped, so it can't carry a
+/// usable owner reference to a namespaced Webpage) or a child named `<name>` inside it: the one
+/// bound to its URL and any waiting for that URL.
 #[must_use]
-pub fn references(wp: &Webpage, cm: &ConfigMap) -> bool {
-    if cm.namespace() != wp.namespace() {
-        return false;
-    }
+pub fn created_by(store: &Store<Webpage>, object_meta: &ObjectMeta) -> Vec<ObjectRef<Webpage>> {
+    map_to_object_ref(store, |wp| {
+        let target_ns = target_namespace(&wp.name_any());
+        match object_meta.namespace.as_deref() {
+            None => object_meta.name.as_deref() == Some(target_ns.as_str()),
+            Some(ns) => ns == target_ns && object_meta.name == Some(wp.name_any()),
+        }
+    })
+}
 
-    if let Some(html_from) = &wp.spec.html_from {
-        return cm.name_any() == html_from.config_map_name;
-    }
+/// The Webpages that `ConfigMap`s reference.
+#[must_use]
+pub fn references(store: &Store<Webpage>, cm: &ConfigMap) -> Vec<ObjectRef<Webpage>> {
+    map_to_object_ref(store, |wp| {
+        if ResourceExt::namespace(cm) != ResourceExt::namespace(wp) {
+            return false;
+        }
 
-    false
+        if let Some(html_from) = &wp.spec.html_from {
+            return cm.name_any() == html_from.config_map_name;
+        }
+
+        false
+    })
+}
+
+fn map_to_object_ref<P>(store: &Store<Webpage>, predicate: P) -> Vec<ObjectRef<Webpage>>
+where
+    P: Fn(&Webpage) -> bool,
+{
+    store
+        .state_filter(predicate)
+        .into_iter()
+        .map(|wp| ObjectRef::from(wp.as_ref()))
+        .collect()
 }
 
 fn new_condition(
@@ -557,7 +637,7 @@ fn new_condition(
 
 #[must_use]
 fn new_match_labels(name: &str) -> BTreeMap<String, String> {
-    let kind = Webpage::kind(&());
+    let kind = <Webpage as kube::Resource>::kind(&());
     BTreeMap::from([
         (NAME_LABEL.to_string(), kind.to_ascii_lowercase()),
         (
@@ -573,8 +653,9 @@ mod tests {
     use super::*;
     use kube::{CustomResourceExt, Resource};
 
-    const NAME: &str = "test-name";
-    const EXPECTED_NAMESPACE: &str = const_format::concatcp!(WP_NAMESPACE_PREFIX, "-", NAME);
+    const WP_NAME: &str = "test-name";
+    const WP_NAMESPACE: &str = "test-namespace";
+    const EXPECTED_NAMESPACE: &str = const_format::concatcp!(WP_NAMESPACE_PREFIX, "-", WP_NAME);
     const UID: &str = "test-uid";
     const EXPECTED_HTML: &str = "<!doctype html><html></html>";
     const EXPECTED_REPLICAS: i32 = 2;
@@ -591,55 +672,49 @@ mod tests {
 
     #[test]
     fn test_new_namespace() {
-        let (_, controller_ref) = new_webpage_controller_ref();
-        let namespace = new_namespace(NAME, &controller_ref);
+        let namespace = new_namespace(WP_NAMESPACE, WP_NAME);
         assert_eq!(namespace.metadata.name.unwrap(), EXPECTED_NAMESPACE);
 
         let labels = namespace.metadata.labels.unwrap();
         assert_eq!(*labels.get(PUBLIC_GATEWAY_LABEL).unwrap(), true.to_string());
+        assert_eq!(labels.get(BOUND_NAMESPACE_LABEL).unwrap(), WP_NAMESPACE);
 
         assert!(namespace.spec.is_some());
     }
 
     #[test]
     fn test_new_object_meta() {
-        let (_, controller_ref) = new_webpage_controller_ref();
-        let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
-        let om = new_object_meta(NAME, &owner_ref);
-        assert_eq!(om.name.unwrap(), NAME);
-        assert_eq!(om.labels.unwrap(), new_match_labels(NAME));
+        let owner_ref = new_namespace_controller_ref();
+        let om = new_object_meta(WP_NAME, &owner_ref);
+        assert_eq!(om.name.unwrap(), WP_NAME);
+        assert_eq!(om.labels.unwrap(), new_match_labels(WP_NAME));
         assert_eq!(om.owner_references.unwrap(), vec![owner_ref]);
     }
 
     #[test]
     fn test_new_config_map() {
-        let (wp, controller_ref) = new_webpage_controller_ref();
-        let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
-        let cm = new_config_map(NAME, &owner_ref, &wp.spec.html.unwrap());
+        let wp = new_webpage();
+        let owner_ref = new_namespace_controller_ref();
+        let cm = new_config_map(WP_NAME, &owner_ref, &wp.spec.html.unwrap());
         assert_eq!(cm.data.unwrap().get(INDEX_FILE).unwrap(), EXPECTED_HTML);
     }
 
     #[test]
     fn test_new_deployment() {
-        let (wp, controller_ref) = new_webpage_controller_ref();
-        let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
-        let dep = new_deployment(&wp, NAME, &owner_ref);
+        let wp = new_webpage();
+        let owner_ref = new_namespace_controller_ref();
+        let dep = new_deployment(&wp, WP_NAME, &owner_ref);
         assert_eq!(dep.spec.replicas.unwrap(), EXPECTED_REPLICAS);
     }
 
     #[test]
     fn test_new_service() {
-        let (wp, controller_ref) = new_webpage_controller_ref();
-        let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
-        let service = new_service(NAME, &owner_ref);
+        let wp = new_webpage();
+        let owner_ref = new_namespace_controller_ref();
 
+        let service = new_service(WP_NAME, &owner_ref);
         let spec = service.spec.unwrap();
         let selector = spec.selector.unwrap();
-
-        let dep = new_deployment(&wp, NAME, &controller_ref);
-        let pod_labels = dep.spec.template.metadata.unwrap().labels.unwrap();
-
-        assert_eq!(selector, pod_labels);
 
         let service_ports = spec.ports.unwrap();
         assert_eq!(service_ports.len(), 1);
@@ -647,20 +722,24 @@ mod tests {
         let service_port = service_ports.into_iter().next().unwrap();
         assert_eq!(service_port.name.unwrap(), PORT_NAME);
         assert_eq!(service_port.port, PORT_NUMBER);
+
+        let dep = new_deployment(&wp, WP_NAME, &owner_ref);
+        let pod_labels = dep.spec.template.metadata.unwrap().labels.unwrap();
+
+        assert_eq!(selector, pod_labels);
     }
 
     #[test]
     fn test_new_http_route() {
-        let (_, controller_ref) = new_webpage_controller_ref();
-        let (_, owner_ref) = new_namespace_controller_ref(NAME, &controller_ref);
+        let owner_ref = new_namespace_controller_ref();
 
-        let http_route = new_http_route(NAME, &owner_ref);
-        assert_eq!(http_route.metadata.name.unwrap(), NAME);
+        let http_route = new_http_route(WP_NAME, &owner_ref);
+        assert_eq!(http_route.metadata.name.unwrap(), WP_NAME);
 
         let spec = http_route.spec;
         assert_eq!(
             spec.hostnames.unwrap(),
-            vec![format!("{NAME}.ephemeral-roles.net")]
+            vec![format!("{WP_NAME}.ephemeral-roles.net")]
         );
 
         let parent_refs = spec.parent_refs.unwrap();
@@ -694,13 +773,13 @@ mod tests {
 
         let backend_ref = backend_refs.into_iter().next().unwrap();
         assert_eq!(backend_ref.kind.unwrap(), "Service");
-        assert_eq!(backend_ref.name, NAME);
+        assert_eq!(backend_ref.name, WP_NAME);
         assert_eq!(backend_ref.port.unwrap(), PORT_NUMBER);
     }
 
     #[test]
     fn test_new_status() {
-        let (mut wp, _) = new_webpage_controller_ref();
+        let mut wp = new_webpage();
         wp.metadata.generation = Some(GENERATION);
         let cases = [
             (
@@ -741,7 +820,7 @@ mod tests {
             assert_eq!(condition.observed_generation, Some(GENERATION));
             assert_eq!(
                 condition.message,
-                format!("https://{NAME}.ephemeral-roles.net")
+                format!("https://{WP_NAME}.ephemeral-roles.net")
             );
         }
     }
@@ -776,7 +855,7 @@ mod tests {
 
     #[test]
     fn test_new_condition() {
-        let (mut wp, _) = new_webpage_controller_ref();
+        let mut wp = new_webpage();
         wp.metadata.generation = Some(GENERATION);
 
         // the transition time is kept while the status is unchanged and moves when it flips
@@ -826,25 +905,131 @@ mod tests {
             ..Default::default()
         };
 
-        let (mut wp, _) = new_webpage_controller_ref();
-        wp.metadata.namespace = Some(NAMESPACE.to_string());
-        assert!(
-            !references(&wp, &new_cm(NAMESPACE, CM_NAME)),
-            "inline html refers to no ConfigMap"
-        );
+        let mut inline_html_wp = new_webpage();
+        inline_html_wp.metadata.namespace = Some(NAMESPACE.to_string());
 
-        wp.spec.html = None;
-        wp.spec.html_from = Some(HtmlFrom {
+        let mut html_from_wp = inline_html_wp.clone();
+        html_from_wp.metadata.name = Some("from-config-map".to_string());
+        html_from_wp.spec.html = None;
+        html_from_wp.spec.html_from = Some(HtmlFrom {
             config_map_name: CM_NAME.to_string(),
         });
-        assert!(references(&wp, &new_cm(NAMESPACE, CM_NAME)));
+
+        let (store, mut writer) = kube::runtime::reflector::store();
+        for w in [&inline_html_wp, &html_from_wp] {
+            writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(w.clone()));
+        }
+
+        assert_eq!(
+            references(&store, &new_cm(NAMESPACE, CM_NAME)),
+            vec![ObjectRef::from(&html_from_wp)],
+            "only the Webpage whose htmlFrom names the ConfigMap; inline html refers to none"
+        );
         assert!(
-            !references(&wp, &new_cm("other-namespace", CM_NAME)),
+            references(&store, &new_cm("other-namespace", CM_NAME)).is_empty(),
             "same name in another namespace"
         );
         assert!(
-            !references(&wp, &new_cm(NAMESPACE, "other-name")),
+            references(&store, &new_cm(NAMESPACE, "other-name")).is_empty(),
             "another ConfigMap in the same namespace"
+        );
+    }
+
+    #[test]
+    fn test_created_by() {
+        let new_meta = |namespace: Option<&str>, name: &str| ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: namespace.map(str::to_string),
+            ..Default::default()
+        };
+
+        let wp = new_webpage();
+        let mut waiting_wp = new_webpage();
+        waiting_wp.metadata.namespace = Some("waiting-namespace".to_string());
+        let mut other_wp = new_webpage();
+        other_wp.metadata.name = Some("other-name".to_string());
+
+        let (store, mut writer) = kube::runtime::reflector::store();
+        for w in [&wp, &waiting_wp, &other_wp] {
+            writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(w.clone()));
+        }
+
+        let sorted = |mut refs: Vec<ObjectRef<Webpage>>| {
+            refs.sort_by_key(ToString::to_string);
+            refs
+        };
+        let same_name = sorted(vec![ObjectRef::from(&wp), ObjectRef::from(&waiting_wp)]);
+
+        assert_eq!(
+            sorted(created_by(
+                &store,
+                &new_meta(Some(EXPECTED_NAMESPACE), WP_NAME)
+            )),
+            same_name,
+            "the Webpage bound to the URL and the one waiting for it"
+        );
+        assert!(
+            created_by(
+                &store,
+                &new_meta(Some(EXPECTED_NAMESPACE), "kube-root-ca.crt")
+            )
+            .is_empty(),
+            "another object in the Webpage's namespace"
+        );
+        assert!(
+            created_by(&store, &new_meta(Some("other-namespace"), WP_NAME)).is_empty(),
+            "same name in another namespace"
+        );
+        assert_eq!(
+            sorted(created_by(&store, &new_meta(None, EXPECTED_NAMESPACE))),
+            same_name,
+            "the Webpage's Namespace"
+        );
+        assert!(
+            created_by(&store, &new_meta(None, WP_NAME)).is_empty(),
+            "a cluster-scoped object that isn't the Webpage's Namespace"
+        );
+    }
+
+    #[test]
+    fn test_is_bound_by() {
+        let wp = new_webpage();
+
+        assert!(is_bound_by(&new_namespace(WP_NAMESPACE, WP_NAME), &wp));
+        assert!(
+            !is_bound_by(&new_namespace("other-namespace", WP_NAME), &wp),
+            "same name in another namespace"
+        );
+        assert!(
+            !is_bound_by(&Namespace::default(), &wp),
+            "no label: made before it, or by someone else"
+        );
+    }
+
+    #[test]
+    fn test_new_url_in_use_status() {
+        let wp = new_webpage();
+
+        let status = new_url_in_use_status(
+            &wp,
+            &WebpageStatus::default(),
+            &new_namespace("other-namespace", WP_NAME),
+        );
+        let condition = &status.conditions[0];
+        assert_eq!(condition.status, CONDITION_STATUS_FALSE);
+        assert_eq!(condition.reason, CONDITION_REASON_URL_IN_USE);
+        assert_eq!(
+            condition.message,
+            format!(
+                "https://{WP_NAME}.ephemeral-roles.net is already bound to Webpage other-namespace/{WP_NAME}"
+            )
+        );
+
+        let status = new_url_in_use_status(&wp, &WebpageStatus::default(), &Namespace::default());
+        assert!(
+            status.conditions[0]
+                .message
+                .ends_with("bound to another Webpage")
         );
     }
 
@@ -859,37 +1044,24 @@ mod tests {
         }
     }
 
-    fn new_webpage_controller_ref() -> (Webpage, OwnerReference) {
+    fn new_webpage() -> Webpage {
         let mut wp = Webpage::new(
-            NAME,
+            WP_NAME,
             WebpageSpec {
                 html: Some(EXPECTED_HTML.to_string()),
                 replicas: EXPECTED_REPLICAS,
                 ..Default::default()
             },
         );
+        wp.metadata.namespace = Some(WP_NAMESPACE.to_string());
         wp.metadata.uid = Some(UID.to_string());
-
-        let controller_ref = wp
-            .controller_owner_ref(&())
-            .ok_or(PermanentError::EmptyControllerOwnerReference)
-            .unwrap();
-
-        (wp, controller_ref)
+        wp
     }
 
-    fn new_namespace_controller_ref(
-        name: &str,
-        controller_ref: &OwnerReference,
-    ) -> (Namespace, OwnerReference) {
-        let mut ns = new_namespace(name, controller_ref);
+    fn new_namespace_controller_ref() -> OwnerReference {
+        let mut ns = new_namespace(WP_NAMESPACE, WP_NAME);
         ns.metadata.uid = Some(UID.to_string());
-
-        (
-            ns.clone(),
-            ns.controller_owner_ref(&())
-                .ok_or(PermanentError::EmptyControllerOwnerReference)
-                .unwrap_or_default(),
-        )
+        ns.controller_owner_ref(&())
+            .expect("the namespace has a uid")
     }
 }

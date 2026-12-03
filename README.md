@@ -48,9 +48,16 @@ packages and deploys an MVP ahead of the roadmap. What exists today:
   - rejects inline HTML over 1,000,000 bytes, which the character limit can miss for multi-byte
     text: it sets `Ready=False` with reason `HtmlTooLarge`, emits one Warning Event, and waits
     for the spec to change;
-  - server-side applies, as field manager `rust-operator`, a namespace `wp-<name>`, owned by
-    the `Webpage` and labeled `ephemeral-roles.net/public-gateway=true` (so its routes can
-    attach to the shared Gateway) and `linkerd.io/inject=enabled`;
+  - binds the URL `https://<name>.ephemeral-roles.net` by creating the namespace `wp-<name>`,
+    labeled `demo.ephemeral-roles.net/bound-namespace=<ns>`. Namespace names are unique, so
+    only one `Webpage` can create it. A second `Webpage` named `<name>` in another namespace
+    gets `Ready=False` with reason `UrlInUse`, naming the `Webpage` that holds the URL, plus one
+    Warning Event, and touches nothing. It gets the URL once the holder is deleted. A
+    `wp-<name>` namespace without the label is never adopted, so one made before the label
+    needs it by hand: `kubectl label ns wp-<name> demo.ephemeral-roles.net/bound-namespace=<ns>`;
+  - server-side applies, as field manager `rust-operator`, that namespace's labels: the one
+    above, `ephemeral-roles.net/public-gateway=true` (so its routes can attach to the shared
+    Gateway) and `linkerd.io/inject=enabled`;
   - for `htmlFrom`, reads the named ConfigMap. If it or its `index.html` key is missing, it sets
     `Ready=False` with reason `ConfigMapNotFound` or `ConfigMapKeyNotFound` and waits for a
     change instead of retrying;
@@ -63,10 +70,14 @@ packages and deploys an MVP ahead of the roadmap. What exists today:
     `True`/`Ready`, with the page's URL as its message). The status is deterministic, so an
     idle cluster doesn't hot-loop.
 
-  When a `Webpage` is deleted, the finalizer removes its index entry and deletes `wp-<name>`,
-  which takes the children with it. Both steps treat "already gone" as success.
+  When a `Webpage` is deleted, the finalizer removes its index entry and, if it holds the URL,
+  deletes `wp-<name>`, which takes the children with it. Both steps treat "already gone" as
+  success.
 
-  It watches the children (filtered by a managed-by label) and ConfigMaps. A ConfigMap change
+  `.owns()` can't map the children back: the namespace is cluster-scoped and everything else is
+  owned by it. So the controller watches the namespace and the children (filtered by a
+  managed-by label) and maps them by name to every `Webpage` `<name>`: the holder, and any
+  waiting for the URL. It also watches all ConfigMaps. A ConfigMap change
   reconciles every `Webpage` in the same namespace whose `htmlFrom` names it, found through the
   controller's own cache, so editing that ConfigMap updates the page without touching the
   `Webpage`. After a successful reconcile it resyncs every 5 minutes; transient errors retry
@@ -82,14 +93,8 @@ packages and deploys an MVP ahead of the roadmap. What exists today:
 - **A demo page**: `static/demo.html` is an interactive diagram of how the operator serves a
   page, and `static/demo.yml` wraps it in a `Webpage` named `demo`.
 
-Known gaps:
-
-- The children are owned by the namespace rather than the `Webpage`, so `.owns()` never maps
-  their changes back to the `Webpage`. If the pods aren't ready yet when it reconciles,
-  `readyReplicas` and `Ready` stay out of date until the next 5-minute resync.
-- The child namespace and hostname are derived from the name alone, so two `Webpage`s with the
-  same name in different namespaces collide, and deleting either one deletes the namespace
-  both use.
+A CEL rule on the CRD limits `Webpage` names to DNS labels of at most 55 characters, since the
+name becomes the URL, the `wp-<name>` namespace and the `webpage-<name>` instance label.
 
 Not done yet: production readiness (steps 15–19): integration tests, metrics, health probes, leader election, and CI for the image.
 
