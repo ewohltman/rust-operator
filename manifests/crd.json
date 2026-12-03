@@ -136,7 +136,13 @@
               "spec"
             ],
             "title": "Webpage",
-            "type": "object"
+            "type": "object",
+            "x-kubernetes-validations": [
+              {
+                "message": "name must be at most 55 lowercase letters, digits and '-', starting and ending with a letter or digit",
+                "rule": "self.metadata.name.size() <= 55 && self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')"
+              }
+            ]
           }
         },
         "served": true,
